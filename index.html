@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Microfone do Celular</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --fg:#e2e8f0; --muted:#94a3b8; --accent:#22c55e; --danger:#ef4444; --warn:#f59e0b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px; }
+  .card { background:var(--card); border-radius:16px; padding:24px; width:100%; max-width:420px; box-shadow:0 10px 30px rgba(0,0,0,.3); }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:.9rem; margin:0 0 16px; }
+  .tabs { display:flex; gap:8px; margin-bottom:16px; }
+  .tab { flex:1; padding:10px; border:0; border-radius:10px; background:#334155; color:var(--fg); cursor:pointer; font-weight:600; }
+  .tab.active { background:var(--accent); color:#052e16; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:12px 0; }
+  button { padding:12px 16px; border:0; border-radius:10px; background:var(--accent); color:#052e16; font-weight:700; cursor:pointer; font-size:1rem; }
+  button.secondary { background:#334155; color:var(--fg); }
+  button.danger { background:var(--danger); color:#fff; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  input { padding:12px; border-radius:10px; border:1px solid #475569; background:#0f172a; color:var(--fg); font-size:1.1rem; letter-spacing:4px; text-align:center; flex:1; min-width:0; }
+  .code { font-size:2.4rem; font-weight:800; letter-spacing:8px; text-align:center; padding:12px; background:#0f172a; border-radius:12px; margin:12px 0; }
+  .meter { height:14px; background:#0f172a; border-radius:7px; overflow:hidden; margin:8px 0; }
+  .meter > div { height:100%; width:0%; background:linear-gradient(90deg,#22c55e,#f59e0b,#ef4444); transition:width .08s; }
+  .status { font-size:.9rem; color:var(--muted); margin:8px 0; min-height:1.2em; }
+  .status.err { color:var(--danger); }
+  .status.ok { color:var(--accent); }
+  label { font-size:.85rem; color:var(--muted); display:block; margin:8px 0 4px; }
+  select { width:100%; padding:10px; border-radius:10px; border:1px solid #475569; background:#0f172a; color:var(--fg); }
+  .hidden { display:none; }
+  .tip { font-size:.8rem; color:var(--muted); margin-top:12px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>🎤 Microfone do Celular</h1>
+  <p class="sub">Use o celular como microfone do PC, sem instalar nada.</p>
+  <div class="tabs">
+    <button class="tab active" id="tabPhone">Celular (enviar)</button>
+    <button class="tab" id="tabPc">PC (receber)</button>
+  </div>
+
+  <!-- PHONE -->
+  <div id="phoneView">
+    <p class="status">Toque em "Ligar" para começar a enviar áudio.</p>
+    <div class="code" id="code">------</div>
+    <div class="row">
+      <button id="btnStart">Ligar</button>
+      <button id="btnStop" class="secondary" disabled>Desligar</button>
+      <button id="btnMute" class="secondary" disabled>Mudo</button>
+    </div>
+    <label>Volume enviado</label>
+    <div class="meter"><div id="phoneMeter"></div></div>
+    <p class="status" id="phoneStatus"></p>
+    <p class="tip">No PC, digite o código acima. Mantenha esta aba aberta.</p>
+  </div>
+
+  <!-- PC -->
+  <div id="pcView" class="hidden">
+    <label>Código do celular</label>
+    <div class="row">
+      <input id="codeInput" placeholder="000000" maxlength="6" inputmode="numeric">
+      <button id="btnConnect">Conectar</button>
+    </div>
+    <label>Dispositivo de saída (ex.: VB-Cable)</label>
+    <select id="sinkSelect"></select>
+    <button id="btnRefreshSinks" class="secondary" style="margin-top:8px">Atualizar lista</button>
+    <label>Volume recebido</label>
+    <div class="meter"><div id="pcMeter"></div></div>
+    <p class="status" id="pcStatus"></p>
+    <audio id="audio" autoplay playsinline></audio>
+  </div>
+</div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const phoneView = $('phoneView'), pcView = $('pcView');
+  const tabPhone = $('tabPhone'), tabPc = $('tabPc');
+
+  let peer = null;
+  let localStream = null;
+  let currentCall = null;
+  let muted = false;
+  let wakeLock = null;
+  let analyser = null, audioCtx = null, meterEl = null, meterRaf = null;
+
+  function setTab(phone) {
+    tabPhone.classList.toggle('active', phone);
+    tabPc.classList.toggle('active', !phone);
+    phoneView.classList.toggle('hidden', !phone);
+    pcView.classList.toggle('hidden', phone);
+  }
+  tabPhone.onclick = () => setTab(true);
+  tabPc.onclick = () => setTab(false);
+
+  function setStatus(el, msg, cls) {
+    el.textContent = msg;
+    el.className = 'status' + (cls ? ' ' + cls : '');
+  }
+
+  function genCode() { return String(Math.floor(100000 + Math.random()*900000)); }
+
+  function startMeter(streamOrEl, meter) {
+    meterEl = meter;
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = streamOrEl instanceof MediaStream
+      ? audioCtx.createMediaStreamSource(streamOrEl)
+      : audioCtx.createMediaElementSource(streamOrEl);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 256;
+    src.connect(analyser);
+    // Do not connect analyser to destination (avoid feedback / double playback)
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    function loop() {
+      analyser.getByteFrequencyData(data);
+      let sum = 0; for (let i=0;i<data.length;i++) sum += data[i];
+      const avg = sum / data.length / 255;
+      meter.style.width = Math.min(100, avg*200) + '%';
+      meterRaf = requestAnimationFrame(loop);
+    }
+    loop();
+  }
+
+  function stopMeter() { if (meterRaf) cancelAnimationFrame(meterRaf); meterRaf = null; }
+
+  async function acquireWakeLock() {
+    try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch(e){}
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && localStream) acquireWakeLock(); });
+
+  // PHONE
+  $('btnStart').onclick = async () => {
+    try {
+      localStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true }, video:false });
+    } catch (e) {
+      setStatus($('phoneStatus'), 'Não foi possível acessar o microfone: ' + e.message, 'err');
+      return;
+    }
+    // create peer with short code
+    let code = genCode();
+    // try a few times
+    for (let i=0;i<5;i++){
+      try {
+        peer = new Peer(code);
+        await new Promise((res, rej) => {
+          peer.on('open', res);
+          peer.on('error', rej);
+          setTimeout(() => rej(new Error('timeout')), 8000);
+        });
+        break;
+      } catch(e) {
+        code = genCode();
+        if (peer) { try { peer.destroy(); } catch(_){} }
+      }
+    }
+    if (!peer || !peer.open) {
+      setStatus($('phoneStatus'), 'Falha ao criar código. Tente novamente.', 'err');
+      localStream.getTracks().forEach(t=>t.stop());
+      localStream = null;
+      return;
+    }
+    $('code').textContent = code;
+    $('btnStart').disabled = true;
+    $('btnStop').disabled = false;
+    $('btnMute').disabled = false;
+    setStatus($('phoneStatus'), 'Aguardando conexão do PC...', 'ok');
+    acquireWakeLock();
+
+    // handle incoming calls? phone is caller; but PC connects by code -> PC calls phone?
+    // Design: PC dials phone's peer id. Phone answers with stream.
+    peer.on('call', (call) => {
+      call.answer(localStream);
+      currentCall = call;
+      call.on('stream', () => {});
+      call.on('close', () => { setStatus($('phoneStatus'), 'PC desconectou.', 'err'); });
+      call.on('error', (e) => setStatus($('phoneStatus'), 'Erro: ' + e.message, 'err'));
+      setStatus($('phoneStatus'), 'Conectado ao PC!', 'ok');
+    });
+
+    // meter
+    stopMeter();
+    startMeter(localStream, $('phoneMeter'));
+    // remove monitoring to speaker (already disconnected)
+  };
+
+  $('btnStop').onclick = () => {
+    if (currentCall) { try { currentCall.close(); } catch(e){} currentCall = null; }
+    if (localStream) { localStream.getTracks().forEach(t=>t.stop()); localStream = null; }
+    if (peer) { try { peer.destroy(); } catch(e){} peer = null; }
+    if (wakeLock) { try { wakeLock.release(); } catch(e){} wakeLock = null; }
+    stopMeter();
+    $('code').textContent = '------';
+    $('btnStart').disabled = false;
+    $('btnStop').disabled = true;
+    $('btnMute').disabled = true;
+    muted = false; $('btnMute').textContent = 'Mudo';
+    setStatus($('phoneStatus'), 'Desligado.', '');
+  };
+
+  $('btnMute').onclick = () => {
+    if (!localStream) return;
+    muted = !muted;
+    localStream.getAudioTracks().forEach(t => t.enabled = !muted);
+    $('btnMute').textContent = muted ? 'Desmutar' : 'Mudo';
+  };
+
+  // PC
+  async function loadSinks() {
+    const sel = $('sinkSelect');
+    sel.innerHTML = '';
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const outputs = devices.filter(d => d.kind === 'audiooutput');
+      if (outputs.length === 0) {
+        const opt = document.createElement('option'); opt.value=''; opt.textContent='Padrão do sistema'; sel.appendChild(opt);
+        return;
+      }
+      outputs.forEach(d => {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = d.label || ('Saída ' + d.deviceId.slice(0,6));
+        sel.appendChild(opt);
+      });
+    } catch(e) {
+      const opt = document.createElement('option'); opt.value=''; opt.textContent='Padrão do sistema'; sel.appendChild(opt);
+    }
+  }
+  $('btnRefreshSinks').onclick = loadSinks;
+  loadSinks();
+
+  $('btnConnect').onclick = async () => {
+    const code = $('codeInput').value.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setStatus($('pcStatus'), 'Digite um código de 6 dígitos.', 'err');
+      return;
+    }
+    $('btnConnect').disabled = true;
+    setStatus($('pcStatus'), 'Conectando...', '');
+    // create peer (anonymous)
+    peer = new Peer();
+    peer.on('open', () => {
+      // dial phone
+      // need a stream? PC just receives; call with null? PeerJS requires stream or empty. Use empty constraints.
+      const call = peer.call(code, new MediaStream());
+      currentCall = call;
+      call.on('stream', (remoteStream) => {
+        const audio = $('audio');
+        audio.srcObject = remoteStream;
+        audio.play().catch(()=>{});
+        // apply sink
+        applySink();
+        setStatus($('pcStatus'), 'Conectado! Áudio recebido.', 'ok');
+        stopMeter();
+        startMeter(audio, $('pcMeter'));
+      });
+      call.on('close', () => setStatus($('pcStatus'), 'Desconectado.', 'err'));
+      call.on('error', (e) => { setStatus($('pcStatus'), 'Erro: ' + e.message, 'err'); $('btnConnect').disabled = false; });
+    });
+    peer.on('error', (e) => {
+      setStatus($('pcStatus'), 'Erro PeerJS: ' + e.message, 'err');
+      $('btnConnect').disabled = false;
+    });
+  };
+
+  async function applySink() {
+    const audio = $('audio');
+    if (typeof audio.setSinkId === 'function') {
+      try { await audio.setSinkId($('sinkSelect').value); } catch(e) { setStatus($('pcStatus'), 'Não foi possível trocar saída: ' + e.message, 'err'); }
+    }
+  }
+  $('sinkSelect').onchange = applySink;
+
+  // request mic permission to get labels
+  (async () => {
+    try { await navigator.mediaDevices.getUserMedia({audio:true}); } catch(e){}
+    loadSinks();
+  })();
+})();
+</script>
+</body>
+</html>
